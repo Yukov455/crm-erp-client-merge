@@ -34,10 +34,37 @@ class FixtureMergeTests(unittest.TestCase):
                 "erp_fetched": 11,
                 "records_dropped": 5,
                 "duplicates_merged": 7,
-                "unique_clients": 16,
+                "unique_clients": 9,
             },
         )
-        self.assertEqual(len(self.result["clients"]), 16)
+        self.assertEqual(len(self.result["clients"]), 9)
+        self.assertTrue(all(client["amount"] >= 200 for client in self.result["clients"]))
+
+    def test_small_merged_amounts_are_omitted(self):
+        for name in (
+            "Гость 1",
+            "Гость 2",
+            "Гость 3",
+            "Сотрудник A",
+            "Сотрудник B",
+            "Сотрудник C",
+            "Сотрудник D",
+        ):
+            self.assertNotIn(name, self.clients)
+        self.assertEqual(
+            {name: client["amount"] for name, client in self.clients.items()},
+            {
+                "Анна (рабочий)": 1900,
+                "Иван Петров (актуальн)": 1650,
+                "Морозова Е.": 1500,
+                "Пётр (CRM)": 1400,
+                "Сайтов Б.": 1000,
+                "Павел Орлов": 500,
+                "Олег Эрпов": 450,
+                "Мария Эрпова": 300,
+                "Сергей Зайцев": 250,
+            },
+        )
 
     def test_service_contacts_are_absent_and_do_not_merge_people(self):
         kept = _kept_records()
@@ -45,16 +72,6 @@ class FixtureMergeTests(unittest.TestCase):
         for client in self.result["clients"]:
             self.assertFalse(set(client["phones"]) & SERVICE_CONTACTS)
             self.assertFalse(set(client["emails"]) & SERVICE_CONTACTS)
-        self.assertEqual(
-            sorted(name for name in self.clients if name.startswith("Сотрудник")),
-            ["Сотрудник A", "Сотрудник B", "Сотрудник C", "Сотрудник D"],
-        )
-        self.assertEqual(
-            [self.clients[name]["amount"] for name in ("Гость 1", "Гость 2", "Гость 3")],
-            [60, 70, 80],
-        )
-        self.assertEqual(self.clients["Гость 1"]["emails"], [])
-        self.assertEqual(self.clients["Сотрудник A"]["phones"], [])
 
     def test_transitive_people_and_conflict_resolution(self):
         ivan = self.clients["Иван Петров (актуальн)"]
@@ -85,7 +102,7 @@ class FixtureMergeTests(unittest.TestCase):
 
     def test_amounts_are_conserved_and_reruns_match(self):
         total = sum(client["amount"] for client in self.result["clients"])
-        self.assertEqual(total, 9660)
+        self.assertEqual(total, 8950)
         self.assertEqual(load_result(), self.result)
 
     def test_schema_keys(self):
@@ -100,38 +117,53 @@ class FixtureMergeTests(unittest.TestCase):
 class RuleTests(unittest.TestCase):
     def test_personal_email_repeated_on_duplicates_still_merges(self):
         crm = [
-            _crm("a", "A", "+79990000001", "a@person.ru", 1, "2026-01-01T00:00:00Z"),
-            _crm("b", "A2", "", "a@person.ru", 2, "2026-01-02T00:00:00Z"),
-            _crm("c", "A3", "+79990000001", "a@person.ru", 3, "2026-01-03T00:00:00Z"),
+            _crm("a", "A", "+79990000001", "a@person.ru", 100, "2026-01-01T00:00:00Z"),
+            _crm("b", "A2", "", "a@person.ru", 50, "2026-01-02T00:00:00Z"),
+            _crm("c", "A3", "+79990000001", "a@person.ru", 50, "2026-01-03T00:00:00Z"),
         ]
         result = merge_clients(crm, [])
         self.assertEqual(result["stats"]["unique_clients"], 1)
         self.assertEqual(result["stats"]["duplicates_merged"], 2)
         self.assertEqual(result["clients"][0]["emails"], ["a@person.ru"])
-        self.assertEqual(result["clients"][0]["amount"], 6)
+        self.assertEqual(result["clients"][0]["amount"], 200)
         self.assertEqual(result["clients"][0]["name"], "A3")
 
     def test_shared_phone_of_three_people_is_not_a_merge_key(self):
         crm = [
-            _crm("a", "A", "+74950000000", "a@x.ru", 1, "2026-01-01T00:00:00Z"),
-            _crm("b", "B", "+74950000000", "b@x.ru", 1, "2026-01-02T00:00:00Z"),
-            _crm("c", "C", "+74950000000", "c@x.ru", 1, "2026-01-03T00:00:00Z"),
+            _crm("a", "A", "+74950000000", "a@x.ru", 200, "2026-01-01T00:00:00Z"),
+            _crm("b", "B", "+74950000000", "b@x.ru", 200, "2026-01-02T00:00:00Z"),
+            _crm("c", "C", "+74950000000", "c@x.ru", 200, "2026-01-03T00:00:00Z"),
         ]
         result = merge_clients(crm, [])
         self.assertEqual(result["stats"]["unique_clients"], 3)
         self.assertEqual(result["stats"]["duplicates_merged"], 0)
         self.assertTrue(all(client["phones"] == [] for client in result["clients"]))
 
+    def test_amount_floor_drops_unrelated_clients_under_200(self):
+        crm = [
+            _crm("a", "Малый", "+79990000011", "small@x.ru", 100, "2026-01-01T00:00:00Z"),
+            _crm("b", "Порог", "+79990000012", "edge@x.ru", 200, "2026-01-02T00:00:00Z"),
+            _crm("c", "Крошка", "+79990000013", "tiny@x.ru", 50, "2026-01-03T00:00:00Z"),
+        ]
+        result = merge_clients(crm, [])
+        self.assertEqual(result["stats"]["records_dropped"], 0)
+        self.assertEqual(result["stats"]["duplicates_merged"], 0)
+        self.assertEqual(result["stats"]["unique_clients"], 1)
+        self.assertEqual(
+            [(client["name"], client["amount"]) for client in result["clients"]],
+            [("Порог", 200)],
+        )
+
     def test_spam_is_dropped_even_with_a_valid_phone(self):
         crm = [
-            _crm("ok", "Живой", "+79991112233", "live@x.ru", 10, "2026-01-01T00:00:00Z"),
+            _crm("ok", "Живой", "+79991112233", "live@x.ru", 200, "2026-01-01T00:00:00Z"),
             _crm("bad", "Бот", "+79991112233", "bot@x.ru", 99, "2026-01-02T00:00:00Z", status="spam"),
         ]
         result = merge_clients(crm, [])
         self.assertEqual(result["stats"]["records_dropped"], 1)
         self.assertEqual(result["stats"]["unique_clients"], 1)
         self.assertEqual(result["clients"][0]["name"], "Живой")
-        self.assertEqual(result["clients"][0]["amount"], 10)
+        self.assertEqual(result["clients"][0]["amount"], 200)
         self.assertEqual(result["clients"][0]["emails"], ["live@x.ru"])
 
 
